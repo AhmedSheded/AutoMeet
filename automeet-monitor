@@ -1,0 +1,662 @@
+#!/usr/bin/env bash
+# =============================================================================
+# automeet-monitor — Meeting Auto-Recorder Daemon
+# =============================================================================
+# Monitors PipeWire/PulseAudio for microphone source-output events.
+# When the mic becomes active it debounces briefly, shows a GUI popup, and
+# records mic + system audio with ffmpeg.  Stops automatically when the mic
+# goes idle.
+#
+# State machine:
+#
+#   IDLE ──(mic on)──► DEBOUNCE ──(timer expires)──► POPUP ──(Yes)──► RECORDING
+#     ▲                    │                            │                  │
+#     └────────────────────┘◄──(mic off)────────────────┘◄──(mic off)─────┘
+#              cancelled                  dismissed
+#
+# Runtime files  (all in $XDG_RUNTIME_DIR/automeet — tmpfs, cleared on reboot)
+#   state                 current state string
+#   monitor.lock          single-instance PID lock
+#   ffmpeg.pid            PID of the active ffmpeg process
+#   popup.pid             PID of the active zenity dialog
+#   debounce.pid          PID of the debounce background subshell
+#   debounce.cancel       token file: set to abort pending debounce/popup
+#   current_recording     absolute path of the file being recorded
+#   ffmpeg.log            ffmpeg stderr (inspect if recording fails)
+#
+# Environment overrides:
+#   AUTOMEET_MEETINGS_DIR   output directory (default: ~/meetings)
+#   AUTOMEET_DEBOUNCE_SECS  debounce delay   (default: 3)
+#   AUTOMEET_POPUP_TIMEOUT  popup auto-close (default: 30)
+#   AUTOMEET_FORMAT         ogg | mp3 | flac  (default: ogg, audio-only fallback)
+#   AUTOMEET_BITRATE        audio bitrate     (default: 128k)
+#   AUTOMEET_VIDEO_FORMAT   mp4 | mkv         (default: mp4, used when screen is recorded)
+#   AUTOMEET_VIDEO_FPS      frame rate        (default: 30)
+# =============================================================================
+
+set -uo pipefail
+
+# ── Configuration ─────────────────────────────────────────────────────────────
+readonly MEETINGS_DIR="${AUTOMEET_MEETINGS_DIR:-$HOME/meetings}"
+readonly DEBOUNCE_SECS="${AUTOMEET_DEBOUNCE_SECS:-3}"
+readonly POPUP_TIMEOUT="${AUTOMEET_POPUP_TIMEOUT:-30}"
+readonly AUDIO_FORMAT="${AUTOMEET_FORMAT:-ogg}"
+readonly AUDIO_BITRATE="${AUTOMEET_BITRATE:-128k}"
+readonly VIDEO_FORMAT="${AUTOMEET_VIDEO_FORMAT:-mp4}"
+readonly VIDEO_FPS="${AUTOMEET_VIDEO_FPS:-15}"
+readonly LOG_TAG="automeet"
+
+# ── Runtime directory ─────────────────────────────────────────────────────────
+# $XDG_RUNTIME_DIR is /run/user/$UID — a per-user tmpfs mounted by systemd-logind.
+# Everything here vanishes on reboot, so no stale state survives.
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/automeet"
+mkdir -p "$RUNTIME_DIR"
+
+readonly STATE_FILE="$RUNTIME_DIR/state"
+readonly LOCK_FILE="$RUNTIME_DIR/monitor.lock"
+readonly FFMPEG_PID_FILE="$RUNTIME_DIR/ffmpeg.pid"
+readonly POPUP_PID_FILE="$RUNTIME_DIR/popup.pid"
+readonly DEBOUNCE_PID_FILE="$RUNTIME_DIR/debounce.pid"
+readonly DEBOUNCE_CANCEL_FILE="$RUNTIME_DIR/debounce.cancel"
+readonly CURRENT_RECORDING_FILE="$RUNTIME_DIR/current_recording"
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+log() {
+    local level="$1"; shift
+    # Journald (readable with: journalctl --user -u automeet -f)
+    logger -t "$LOG_TAG" -- "[$level] $*"
+    # stderr for direct terminal use
+    printf '[%s] %-5s %s\n' "$(date '+%H:%M:%S')" "$level" "$*" >&2
+}
+info()  { log "INFO"  "$*"; }
+warn()  { log "WARN"  "$*"; }
+error() { log "ERROR" "$*"; }
+
+# ── State machine ─────────────────────────────────────────────────────────────
+get_state() { cat "$STATE_FILE" 2>/dev/null || echo "IDLE"; }
+
+set_state() {
+    local new="$1"
+    local old; old=$(get_state)
+    echo "$new" > "$STATE_FILE"
+    info "State: $old → $new"
+}
+
+# ── Audio backend detection (informational) ───────────────────────────────────
+detect_audio_backend() {
+    local name
+    name=$(pactl info 2>/dev/null | awk -F': ' '/^Server Name/{print $2}') || true
+    echo "${name:-unknown}"
+}
+
+# ── Count active mic source-outputs ──────────────────────────────────────────
+# "Source outputs" are streams reading FROM a source (microphone or monitor).
+# We exclude monitor sources (*.monitor) so that apps capturing system audio
+# (e.g. OBS loopback) don't falsely trigger the popup.
+count_mic_source_outputs() {
+    local so_info src_info
+    so_info=$(pactl list source-outputs 2>/dev/null) || { echo 0; return; }
+    src_info=$(pactl list sources       2>/dev/null) || src_info=""
+
+    # Exclude our own ffmpeg recorder: while recording it holds the mic open,
+    # which would otherwise prevent stop detection when the meeting app exits.
+    local ffmpeg_pid=""
+    [[ -f "$FFMPEG_PID_FILE" ]] && ffmpeg_pid=$(cat "$FFMPEG_PID_FILE" 2>/dev/null) || true
+
+    local count=0 source_id="" proc_id=""
+
+    _eval_block() {
+        [[ -z "$source_id" ]] && return
+        # Skip our own recorder process
+        [[ -n "$ffmpeg_pid" && "$proc_id" == "$ffmpeg_pid" ]] && return
+        # Look up the source name to skip monitor (system-audio loopback) sources
+        local src_name
+        src_name=$(printf '%s\n' "$src_info" | awk \
+            -v id="$source_id" \
+            'BEGIN { found=0 }
+             /^Source #/       { found = ($0 == "Source #"id) }
+             found && /^\tName:/ { gsub(/^\tName:[[:space:]]*/, ""); print; exit }')
+        [[ -n "$src_name" && "$src_name" == *".monitor" ]] && return
+        (( count++ )) || true
+    }
+
+    while IFS= read -r line; do
+        if [[ "$line" == "Source Output #"* ]]; then
+            _eval_block
+            source_id=""; proc_id=""
+        elif [[ "$line" == *$'\t'"Source: "* ]]; then
+            source_id="${line##*#}"; source_id="${source_id//[^0-9]/}"
+        elif [[ "$line" == *"application.process.id"* ]]; then
+            proc_id="${line#*= \"}"; proc_id="${proc_id%\"}"
+        fi
+    done <<< "$so_info"
+    _eval_block   # handle the last block
+
+    # Clean up the helper so it doesn't leak into global scope
+    unset -f _eval_block
+
+    echo "$count"
+}
+
+# ── Resolve audio devices ─────────────────────────────────────────────────────
+get_mic_source() {
+    local src
+    src=$(pactl get-default-source 2>/dev/null) || src="default"
+    # Sanity: if the default source is itself a monitor, find a real one.
+    if [[ "$src" == *".monitor" ]]; then
+        src=$(pactl list sources short 2>/dev/null | \
+              awk '!/\.monitor/ && !/auto_null/ { print $2; exit }')
+        src="${src:-default}"
+    fi
+    echo "$src"
+}
+
+get_system_audio_monitor() {
+    local sink
+    sink=$(pactl get-default-sink 2>/dev/null) || { echo ""; return; }
+    local mon="${sink}.monitor"
+    # Confirm the monitor source actually exists before using it.
+    if pactl list sources short 2>/dev/null | awk '{print $2}' | grep -qxF "$mon"; then
+        echo "$mon"
+    else
+        echo ""
+    fi
+}
+
+# ── Screen detection ──────────────────────────────────────────────────────────
+# Returns lines of "NAME WxH+X+Y" for each connected monitor via xrandr.
+get_screens() {
+    xrandr --query 2>/dev/null | \
+        awk '/[[:space:]]connected[[:space:]]/ {
+            name = $1
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) {
+                    print name, $i
+                    break
+                }
+            }
+        }'
+}
+
+# Shows a zenity list if multiple screens are present.
+# Prints the selected screen geometry "WxH+X+Y", or "" if unavailable.
+select_screen() {
+    if [[ -z "${DISPLAY:-}" ]]; then
+        warn "No X11 display — screen recording unavailable (Wayland without XWayland)"
+        echo ""
+        return
+    fi
+
+    if ! command -v xrandr &>/dev/null; then
+        warn "xrandr not found — cannot detect screens; using full display"
+        echo ""
+        return
+    fi
+
+    local -a names=() geoms=()
+    while IFS=' ' read -r name geom; do
+        [[ -z "$name" || -z "$geom" ]] && continue
+        names+=("$name")
+        geoms+=("$geom")
+    done < <(get_screens)
+
+    if [[ ${#geoms[@]} -eq 0 ]]; then
+        warn "No monitors detected via xrandr — using full display"
+        echo ""
+        return
+    fi
+
+    if [[ ${#geoms[@]} -eq 1 ]]; then
+        info "Single screen: ${names[0]} ${geoms[0]}"
+        echo "${geoms[0]}"
+        return
+    fi
+
+    # Multiple screens — let user pick.
+    local -a zenity_args=()
+    for i in "${!names[@]}"; do
+        zenity_args+=("${names[$i]}" "${geoms[$i]}")
+    done
+
+    local selected
+    selected=$(zenity --list \
+        --title="AutoMeet — Select Screen" \
+        --text="Multiple screens detected.\nWhich screen should be recorded?" \
+        --column="Screen" --column="Geometry" \
+        --width=420 --height=300 \
+        "${zenity_args[@]}" 2>/dev/null) || {
+        info "Screen selection cancelled — using first screen"
+        echo "${geoms[0]}"
+        return
+    }
+
+    for i in "${!names[@]}"; do
+        if [[ "${names[$i]}" == "$selected" ]]; then
+            echo "${geoms[$i]}"
+            return
+        fi
+    done
+
+    echo "${geoms[0]}"
+}
+
+# ── Recording ─────────────────────────────────────────────────────────────────
+start_recording() {
+    local screen_geom="${1:-}"   # e.g. "1920x1080+0+0", or "" for audio-only
+
+    # Idempotency guard — refuse if ffmpeg is already running.
+    if [[ -f "$FFMPEG_PID_FILE" ]]; then
+        local ex; ex=$(cat "$FFMPEG_PID_FILE" 2>/dev/null)
+        if [[ -n "$ex" ]] && kill -0 "$ex" 2>/dev/null; then
+            warn "Recording already running (PID $ex)"
+            return 0
+        fi
+    fi
+
+    local ts; ts=$(date '+%Y-%m-%d_%H-%M-%S')
+    mkdir -p "$MEETINGS_DIR"
+
+    local mic mon
+    mic=$(get_mic_source)
+    mon=$(get_system_audio_monitor)
+
+    # Decide whether we have a screen to capture.
+    local has_video=false
+    local video_size="" video_offset=""
+    if [[ -n "$screen_geom" && -n "${DISPLAY:-}" ]]; then
+        video_size="${screen_geom%%+*}"          # "1920x1080"
+        local rest="${screen_geom#*+}"           # "0+0"
+        video_offset="${rest/+/,}"               # "0,0"
+        has_video=true
+    fi
+
+    # Choose output file extension.
+    local ext
+    if [[ "$has_video" == "true" ]]; then
+        ext="$VIDEO_FORMAT"
+    else
+        ext="$AUDIO_FORMAT"
+    fi
+
+    local out_file="${MEETINGS_DIR}/meeting_${ts}.${ext}"
+    echo "$out_file" > "$CURRENT_RECORDING_FILE"
+
+    info "Recording → $(basename "$out_file")"
+    info "  mic:    $mic"
+    info "  system: ${mon:-none}"
+    info "  video:  ${screen_geom:-none}"
+
+    # ── Build ffmpeg command ───────────────────────────────────────────────────
+    # Input index tracking: video (optional) is always input 0 when present.
+    local -a cmd=( ffmpeg -nostdin -hide_banner -loglevel warning )
+
+    if [[ "$has_video" == "true" ]]; then
+        cmd+=(
+            -thread_queue_size 1024
+            -f x11grab -r "$VIDEO_FPS"
+            -s "$video_size"
+            -i "${DISPLAY}+${video_offset}"
+        )
+    fi
+
+    cmd+=( -thread_queue_size 1024 -f pulse -i "$mic" )
+
+    if [[ -n "$mon" ]]; then
+        cmd+=( -thread_queue_size 1024 -f pulse -i "$mon" )
+    fi
+
+    # ── Audio mixing and codec selection ──────────────────────────────────────
+    if [[ "$has_video" == "true" ]]; then
+        # Input layout: 0=screen, 1=mic, 2=system (optional)
+        if [[ -n "$mon" ]]; then
+            cmd+=(
+                -filter_complex "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0[aout]"
+                -map 0:v -map "[aout]"
+            )
+        else
+            cmd+=( -map 0:v -map 1:a )
+        fi
+        cmd+=( -c:v libx264 -r "$VIDEO_FPS" -preset ultrafast -crf 23 \
+               -c:a aac -b:a "$AUDIO_BITRATE" \
+               -vsync 1 -async 1 )
+    else
+        # Audio-only: input layout 0=mic, 1=system (optional)
+        if [[ -n "$mon" ]]; then
+            cmd+=(
+                -filter_complex "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0"
+            )
+        fi
+        case "$AUDIO_FORMAT" in
+            ogg|opus) cmd+=( -c:a libopus   -b:a "$AUDIO_BITRATE" -application voip ) ;;
+            mp3)      cmd+=( -c:a libmp3lame -b:a "$AUDIO_BITRATE"                   ) ;;
+            flac)     cmd+=( -c:a flac                                                ) ;;
+            *)        cmd+=( -c:a libopus   -b:a "$AUDIO_BITRATE"                    ) ;;
+        esac
+    fi
+
+    cmd+=( -y "$out_file" )
+
+    # Detach stdin so ffmpeg does not block waiting for keyboard input.
+    "${cmd[@]}" </dev/null >>"$RUNTIME_DIR/ffmpeg.log" 2>&1 &
+    local pid=$!
+    echo "$pid" > "$FFMPEG_PID_FILE"
+
+    # Give ffmpeg 0.5 s to fail fast (bad device name, codec missing, etc.)
+    sleep 0.5
+    if ! kill -0 "$pid" 2>/dev/null; then
+        error "ffmpeg exited immediately — check $RUNTIME_DIR/ffmpeg.log"
+        rm -f "$FFMPEG_PID_FILE" "$CURRENT_RECORDING_FILE"
+        return 1
+    fi
+
+    local mode; mode=$( [[ "$has_video" == "true" ]] && echo "video+audio" || echo "audio only" )
+    notify-send --app-name="AutoMeet" --icon=audio-input-microphone \
+        "Recording started ($mode)" "Saving to $(basename "$out_file")" 2>/dev/null || true
+
+    info "ffmpeg running (PID $pid) [$mode]"
+    set_state "RECORDING"
+    return 0
+}
+
+stop_recording() {
+    if [[ ! -f "$FFMPEG_PID_FILE" ]]; then
+        set_state "IDLE"
+        return
+    fi
+
+    local pid; pid=$(cat "$FFMPEG_PID_FILE" 2>/dev/null)
+    rm -f "$FFMPEG_PID_FILE"
+
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        info "Stopping ffmpeg (PID $pid) — sending SIGTERM for clean flush"
+        kill -TERM "$pid" 2>/dev/null || true
+
+        # Wait up to 10 s for ffmpeg to write the file trailer and exit.
+        local n=0
+        while kill -0 "$pid" 2>/dev/null && (( n < 100 )); do
+            sleep 0.1; (( n++ )) || true
+        done
+
+        # If it is still alive after 10 s, force-kill.
+        if kill -0 "$pid" 2>/dev/null; then
+            warn "ffmpeg did not exit cleanly — sending SIGKILL"
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    else
+        info "ffmpeg already stopped"
+    fi
+
+    if [[ -f "$CURRENT_RECORDING_FILE" ]]; then
+        local f; f=$(cat "$CURRENT_RECORDING_FILE")
+        rm -f "$CURRENT_RECORDING_FILE"
+        if [[ -f "$f" ]]; then
+            local sz; sz=$(du -sh "$f" 2>/dev/null | cut -f1)
+            info "Saved: $(basename "$f") (${sz:-?})"
+            notify-send --app-name="AutoMeet" --icon=document-save \
+                "Recording saved" "$(basename "$f") — ${sz:-unknown size}" 2>/dev/null || true
+        fi
+    fi
+
+    set_state "IDLE"
+}
+
+# ── GUI popup ─────────────────────────────────────────────────────────────────
+show_popup() {
+    # Re-check state: the main loop might have cancelled us between the
+    # sleep finishing and this function being reached.
+    local state; state=$(get_state)
+    if [[ "$state" != "DEBOUNCE" ]]; then
+        info "show_popup: wrong state ($state) — aborting"
+        return
+    fi
+    if [[ -f "$DEBOUNCE_CANCEL_FILE" ]]; then
+        info "show_popup: cancel token present — aborting"
+        return
+    fi
+
+    set_state "POPUP"
+    rm -f "$DEBOUNCE_PID_FILE"
+
+    local exit_code=1
+
+    if command -v zenity &>/dev/null; then
+        zenity \
+            --question \
+            --title="AutoMeet" \
+            --text="<b>Microphone is now active.</b>\n\nWould you like to start recording?" \
+            --ok-label="Start Recording" \
+            --cancel-label="Skip" \
+            --width=380 \
+            --timeout="$POPUP_TIMEOUT" \
+            2>/dev/null &
+        local zp=$!
+        echo "$zp" > "$POPUP_PID_FILE"
+        wait "$zp" || true          # wait is safe: zenity is a child of THIS subshell
+        exit_code=$?
+        rm -f "$POPUP_PID_FILE"
+
+    elif command -v yad &>/dev/null; then
+        yad \
+            --question \
+            --title="AutoMeet" \
+            --text="Microphone is now active.\n\nWould you like to start recording?" \
+            --button="Start Recording:0" \
+            --button="Skip:1" \
+            --width=380 \
+            --timeout="$POPUP_TIMEOUT" \
+            2>/dev/null
+        exit_code=$?
+    else
+        error "No dialog tool found — install zenity:  sudo apt-get install zenity"
+        set_state "IDLE"
+        return
+    fi
+
+    # zenity/yad exit codes: 0=Yes  1=No/Cancel  5=Timeout
+    case "$exit_code" in
+        0)
+            info "User chose to record"
+            local mc; mc=$(count_mic_source_outputs)
+            if (( mc > 0 )); then
+                local screen_geom
+                screen_geom=$(select_screen)
+                start_recording "$screen_geom" || set_state "IDLE"
+            else
+                info "Mic deactivated during popup — skipping"
+                set_state "IDLE"
+            fi
+            ;;
+        1)  info "User declined"; set_state "IDLE" ;;
+        5)  info "Popup timed out after ${POPUP_TIMEOUT}s"; set_state "IDLE" ;;
+        *)  warn "Unexpected exit code $exit_code"; set_state "IDLE" ;;
+    esac
+}
+
+# ── Debounce ──────────────────────────────────────────────────────────────────
+start_debounce() {
+    rm -f "$DEBOUNCE_CANCEL_FILE"
+    set_state "DEBOUNCE"
+    info "Debounce timer: ${DEBOUNCE_SECS}s"
+
+    # Spawn background subshell.
+    # - Traps are reset so killing THIS subshell does not run the parent's cleanup.
+    # - The cancel-file check after sleep prevents a race where the sleep
+    #   already finished but on_source_output_removed set the cancel file.
+    (
+        trap - SIGTERM SIGINT SIGHUP
+        sleep "$DEBOUNCE_SECS"
+        [[ -f "$DEBOUNCE_CANCEL_FILE" ]] && exit 0
+        show_popup
+    ) &
+    echo $! > "$DEBOUNCE_PID_FILE"
+}
+
+cancel_debounce() {
+    info "Cancelling debounce/popup"
+
+    # Set cancel token BEFORE killing the subshell to close the race window
+    # between the sleep expiring and show_popup being entered.
+    touch "$DEBOUNCE_CANCEL_FILE"
+
+    # Kill debounce subshell (which is sleeping, or calling show_popup).
+    if [[ -f "$DEBOUNCE_PID_FILE" ]]; then
+        local p; p=$(cat "$DEBOUNCE_PID_FILE" 2>/dev/null)
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+        rm -f "$DEBOUNCE_PID_FILE"
+    fi
+
+    # Kill the popup dialog if it is already on screen.
+    if [[ -f "$POPUP_PID_FILE" ]]; then
+        local p; p=$(cat "$POPUP_PID_FILE" 2>/dev/null)
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+        rm -f "$POPUP_PID_FILE"
+    fi
+
+    set_state "IDLE"
+}
+
+# ── Event handlers ────────────────────────────────────────────────────────────
+on_source_output_added() {
+    local state; state=$(get_state)
+    local mc; mc=$(count_mic_source_outputs)
+    info "source-output ADDED  │ mic_count=$mc │ state=$state"
+
+    # If count is 0 then the new source-output points to a monitor (system audio
+    # capture by another app), not a real microphone.  Ignore it.
+    (( mc == 0 )) && return
+
+    case "$state" in
+        IDLE)                  start_debounce ;;
+        DEBOUNCE|POPUP|RECORDING) info "Already handling mic activity" ;;
+    esac
+}
+
+on_source_output_removed() {
+    local state; state=$(get_state)
+    local mc; mc=$(count_mic_source_outputs)
+    info "source-output REMOVED │ mic_count=$mc │ state=$state"
+
+    # Other apps are still using the mic — keep the current state.
+    (( mc > 0 )) && { info "Other apps still on mic — continuing"; return; }
+
+    # All mic source-outputs gone.
+    case "$state" in
+        IDLE)       ;;   # Nothing to do.
+        DEBOUNCE)   cancel_debounce ;;
+        POPUP)      info "Mic released during popup — dismissing"; cancel_debounce ;;
+        RECORDING)  info "Mic released — stopping recording";      stop_recording  ;;
+    esac
+}
+
+# ── Shutdown ──────────────────────────────────────────────────────────────────
+cleanup() {
+    info "Shutdown requested (PID $$)"
+    cancel_debounce 2>/dev/null || true
+    [[ "$(get_state)" == "RECORDING" ]] && stop_recording 2>/dev/null || true
+    rm -f "$LOCK_FILE"
+    info "Shutdown complete"
+    exit 0
+}
+
+# ── Single-instance lock ──────────────────────────────────────────────────────
+acquire_lock() {
+    if [[ -f "$LOCK_FILE" ]]; then
+        local ex; ex=$(cat "$LOCK_FILE" 2>/dev/null)
+        if [[ -n "$ex" ]] && kill -0 "$ex" 2>/dev/null; then
+            error "Already running (PID $ex).  Run: systemctl --user stop automeet"
+            exit 1
+        fi
+        warn "Removing stale lock file"
+        rm -f "$LOCK_FILE"
+    fi
+    echo $$ > "$LOCK_FILE"
+}
+
+# ── Display environment (needed for GUI inside systemd user service) ───────────
+setup_display() {
+    # Wayland socket
+    if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+        local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+        for wl in wayland-0 wayland-1; do
+            [[ -S "$rt/$wl" ]] && { export WAYLAND_DISPLAY="$wl"; break; }
+        done
+    fi
+
+    # X11 socket
+    if [[ -z "${DISPLAY:-}" ]]; then
+        for sock in /tmp/.X11-unix/X*; do
+            [[ -S "$sock" ]] && {
+                export DISPLAY=":${sock##/tmp/.X11-unix/X}"
+                break
+            }
+        done
+    fi
+
+    info "DISPLAY=${DISPLAY:-unset}  WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset}"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+main() {
+    acquire_lock
+    set_state "IDLE"
+    trap cleanup SIGTERM SIGINT SIGHUP
+
+    setup_display
+    mkdir -p "$MEETINGS_DIR"
+
+    local backend; backend=$(detect_audio_backend)
+    info "══════════════════════════════════════════"
+    info "  AutoMeet Monitor — PID $$"
+    info "  Audio backend : $backend"
+    info "  Output dir    : $MEETINGS_DIR"
+    info "  Debounce      : ${DEBOUNCE_SECS}s"
+    info "  Popup timeout : ${POPUP_TIMEOUT}s"
+    info "  Runtime dir   : $RUNTIME_DIR"
+    info "  Logs          : journalctl --user -u automeet -f"
+    info "══════════════════════════════════════════"
+
+    # ── Event loop ────────────────────────────────────────────────────────────
+    # We use process substitution  (while ... done < <(...))  instead of a
+    # pipeline  (... | while ... done)  so that the loop body executes in the
+    # CURRENT shell process.  This is critical:
+    #   • background jobs spawned inside (debounce subshell) are direct children
+    #     of this process and are properly tracked.
+    #   • Signal handlers installed above fire correctly.
+    #   • State written by set_state() is visible on the next iteration.
+    while true; do
+        info "Listening on pactl subscribe..."
+
+        while IFS= read -r event; do
+            case "$event" in
+                *"'new'"*"source-output"*)    on_source_output_added   ;;
+                *"'remove'"*"source-output"*) on_source_output_removed ;;
+            esac
+        done < <(pactl subscribe 2>/dev/null | grep --line-buffered "source-output")
+
+        # pactl subscribe exited — usually because PipeWire/PulseAudio restarted.
+        warn "pactl subscribe exited — checking state before restart"
+
+        local state; state=$(get_state)
+        case "$state" in
+            RECORDING)
+                # ffmpeg may still be capturing — only stop if the mic is gone.
+                local mc; mc=$(count_mic_source_outputs)
+                if (( mc == 0 )); then
+                    info "Mic no longer active after restart — stopping recording"
+                    stop_recording
+                else
+                    info "Mic still active — recording continues across restart"
+                fi
+                ;;
+            DEBOUNCE|POPUP)
+                info "Resetting $state state after pactl restart"
+                cancel_debounce
+                ;;
+        esac
+
+        info "Restarting pactl listener in 5s..."
+        sleep 5
+    done
+}
+
+main "$@"

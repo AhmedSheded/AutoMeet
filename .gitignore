@@ -1,0 +1,21 @@
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local test recordings (never commit actual meetings)
+*.mp4
+*.mkv
+*.ogg
+*.mp3
+*.flac
+
+# Runtime state (lives in /run/user/, but just in case)
+*.pid
+*.lock

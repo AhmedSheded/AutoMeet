@@ -1,0 +1,66 @@
+# ~/.config/systemd/user/automeet.service
+#
+# Systemd user service for the AutoMeet meeting auto-recorder.
+# Install with:
+#   cp automeet.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now automeet
+
+[Unit]
+Description=AutoMeet — Microphone Activity Monitor and Meeting Recorder
+# Wait until the graphical session is established so that:
+#   • The PipeWire/PulseAudio socket exists and accepts connections.
+#   • WAYLAND_DISPLAY / DISPLAY are populated (needed for zenity popups).
+#   • The notification daemon is running (for notify-send).
+After=graphical-session.target
+PartOf=graphical-session.target
+
+# Also order after PipeWire and its PulseAudio compatibility shim.
+# These units may not exist on a pure PulseAudio system; that is fine —
+# systemd silently ignores missing optional units in After=.
+After=pipewire.service pipewire-pulse.service pulseaudio.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/automeet-monitor
+
+# Restart on any failure (crash, signal, non-zero exit).
+Restart=on-failure
+RestartSec=10s
+
+# ── Environment ────────────────────────────────────────────────────────────────
+# Inherit DISPLAY and WAYLAND_DISPLAY from the login session so that zenity
+# can open a window.  These are set by the GNOME/KDE session on startup and
+# exported into the systemd user environment via:
+#   dbus-update-activation-environment (run automatically by gnome-session)
+# If your desktop environment does not do this, add explicit values below.
+PassEnvironment=DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
+
+# Fallback values for X11-only setups or when PassEnvironment is insufficient.
+# Uncomment and adjust if zenity cannot open a window.
+#Environment=DISPLAY=:0
+#Environment=WAYLAND_DISPLAY=wayland-0
+
+# ── Optional tuning (uncomment to override defaults) ──────────────────────────
+#Environment=AUTOMEET_MEETINGS_DIR=%h/meetings
+#Environment=AUTOMEET_DEBOUNCE_SECS=3
+#Environment=AUTOMEET_POPUP_TIMEOUT=30
+#Environment=AUTOMEET_FORMAT=ogg
+#Environment=AUTOMEET_BITRATE=128k
+
+# ── Resource limits ───────────────────────────────────────────────────────────
+# The monitor script itself is tiny.  ffmpeg is a child process and is not
+# bounded by these limits unless you add a cgroup wrapper.
+MemoryMax=256M
+CPUQuota=50%
+
+# ── Output ────────────────────────────────────────────────────────────────────
+# stderr goes to the journal; view with:
+#   journalctl --user -u automeet -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=automeet
+
+[Install]
+# Start automatically when the user's graphical session is established.
+WantedBy=graphical-session.target
