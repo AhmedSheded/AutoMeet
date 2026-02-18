@@ -31,7 +31,8 @@
 #   AUTOMEET_FORMAT         ogg | mp3 | flac  (default: ogg, audio-only fallback)
 #   AUTOMEET_BITRATE        audio bitrate     (default: 128k)
 #   AUTOMEET_VIDEO_FORMAT   mp4 | mkv         (default: mp4, used when screen is recorded)
-#   AUTOMEET_VIDEO_FPS      frame rate        (default: 30)
+#   AUTOMEET_VIDEO_FPS      frame rate        (default: 10)
+#   AUTOMEET_STOP_GRACE_SECS  grace period after mic release before stopping (default: 2)
 # =============================================================================
 
 set -uo pipefail
@@ -43,7 +44,8 @@ readonly POPUP_TIMEOUT="${AUTOMEET_POPUP_TIMEOUT:-30}"
 readonly AUDIO_FORMAT="${AUTOMEET_FORMAT:-ogg}"
 readonly AUDIO_BITRATE="${AUTOMEET_BITRATE:-128k}"
 readonly VIDEO_FORMAT="${AUTOMEET_VIDEO_FORMAT:-mp4}"
-readonly VIDEO_FPS="${AUTOMEET_VIDEO_FPS:-15}"
+readonly VIDEO_FPS="${AUTOMEET_VIDEO_FPS:-10}"
+readonly STOP_GRACE_SECS="${AUTOMEET_STOP_GRACE_SECS:-2}"
 readonly LOG_TAG="automeet"
 
 # ── Runtime directory ─────────────────────────────────────────────────────────
@@ -59,6 +61,7 @@ readonly POPUP_PID_FILE="$RUNTIME_DIR/popup.pid"
 readonly DEBOUNCE_PID_FILE="$RUNTIME_DIR/debounce.pid"
 readonly DEBOUNCE_CANCEL_FILE="$RUNTIME_DIR/debounce.cancel"
 readonly CURRENT_RECORDING_FILE="$RUNTIME_DIR/current_recording"
+readonly STOP_DEBOUNCE_PID_FILE="$RUNTIME_DIR/stop_debounce.pid"
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 log() {
@@ -291,39 +294,41 @@ start_recording() {
     local -a cmd=( ffmpeg -nostdin -hide_banner -loglevel warning )
 
     if [[ "$has_video" == "true" ]]; then
+        # Capture full screen at 5 FPS, then scale to 720p to reduce CPU load
         cmd+=(
-            -thread_queue_size 1024
-            -f x11grab -r "$VIDEO_FPS"
-            -s "$video_size"
+            -f x11grab -framerate 5 -video_size "$video_size"
             -i "${DISPLAY}+${video_offset}"
         )
     fi
 
-    cmd+=( -thread_queue_size 1024 -f pulse -i "$mic" )
+    cmd+=( -f pulse -i "$mic" )
 
     if [[ -n "$mon" ]]; then
-        cmd+=( -thread_queue_size 1024 -f pulse -i "$mon" )
+        cmd+=( -f pulse -i "$mon" )
     fi
 
     # ── Audio mixing and codec selection ──────────────────────────────────────
     if [[ "$has_video" == "true" ]]; then
         # Input layout: 0=screen, 1=mic, 2=system (optional)
+        # Scale to half resolution to reduce encoding load while keeping full screen visible
         if [[ -n "$mon" ]]; then
             cmd+=(
-                -filter_complex "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0[aout]"
-                -map 0:v -map "[aout]"
+                -filter_complex "[0:v]scale=iw/2:ih/2[vout];[1:a][2:a]amix=inputs=2:duration=first[aout]"
+                -map "[vout]" -map "[aout]"
             )
         else
-            cmd+=( -map 0:v -map 1:a )
+            cmd+=(
+                -filter_complex "[0:v]scale=iw/2:ih/2[vout]"
+                -map "[vout]" -map 1:a
+            )
         fi
-        cmd+=( -c:v libx264 -r "$VIDEO_FPS" -preset ultrafast -crf 23 \
-               -c:a aac -b:a "$AUDIO_BITRATE" \
-               -vsync 1 -async 1 )
+        cmd+=( -c:v libx264 -preset ultrafast -crf 28 \
+               -c:a aac -b:a "$AUDIO_BITRATE" )
     else
         # Audio-only: input layout 0=mic, 1=system (optional)
         if [[ -n "$mon" ]]; then
             cmd+=(
-                -filter_complex "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0"
+                -filter_complex "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2"
             )
         fi
         case "$AUDIO_FORMAT" in
@@ -398,6 +403,38 @@ stop_recording() {
     fi
 
     set_state "IDLE"
+}
+
+# ── Stop grace period ──────────────────────────────────────────────────────────
+# Meeting apps (Zoom, Teams, Meet) release the mic a few seconds before the call
+# fully ends.  We wait STOP_GRACE_SECS before stopping so the trailing audio/video
+# is not cut off.  If the mic becomes active again during the grace period the
+# timer is cancelled and recording continues uninterrupted.
+start_stop_debounce() {
+    info "Mic released — waiting ${STOP_GRACE_SECS}s grace period before stopping"
+    (
+        trap - SIGTERM SIGINT SIGHUP
+        sleep "$STOP_GRACE_SECS"
+        if [[ "$(get_state)" == "RECORDING" ]]; then
+            local mc; mc=$(count_mic_source_outputs)
+            if (( mc == 0 )); then
+                info "Grace period elapsed — stopping recording"
+                stop_recording
+            else
+                info "Grace period elapsed — mic active again, continuing"
+            fi
+        fi
+    ) &
+    echo $! > "$STOP_DEBOUNCE_PID_FILE"
+}
+
+cancel_stop_debounce() {
+    if [[ -f "$STOP_DEBOUNCE_PID_FILE" ]]; then
+        local p; p=$(cat "$STOP_DEBOUNCE_PID_FILE" 2>/dev/null)
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+        rm -f "$STOP_DEBOUNCE_PID_FILE"
+        info "Stop grace period cancelled — mic re-activated"
+    fi
 }
 
 # ── GUI popup ─────────────────────────────────────────────────────────────────
@@ -526,8 +563,9 @@ on_source_output_added() {
     (( mc == 0 )) && return
 
     case "$state" in
-        IDLE)                  start_debounce ;;
-        DEBOUNCE|POPUP|RECORDING) info "Already handling mic activity" ;;
+        IDLE)       start_debounce ;;
+        RECORDING)  cancel_stop_debounce ;;   # Mic back during grace period — keep recording
+        DEBOUNCE|POPUP) info "Already handling mic activity" ;;
     esac
 }
 
@@ -544,7 +582,7 @@ on_source_output_removed() {
         IDLE)       ;;   # Nothing to do.
         DEBOUNCE)   cancel_debounce ;;
         POPUP)      info "Mic released during popup — dismissing"; cancel_debounce ;;
-        RECORDING)  info "Mic released — stopping recording";      stop_recording  ;;
+        RECORDING)  start_stop_debounce ;;
     esac
 }
 
@@ -552,6 +590,7 @@ on_source_output_removed() {
 cleanup() {
     info "Shutdown requested (PID $$)"
     cancel_debounce 2>/dev/null || true
+    cancel_stop_debounce 2>/dev/null || true
     [[ "$(get_state)" == "RECORDING" ]] && stop_recording 2>/dev/null || true
     rm -f "$LOCK_FILE"
     info "Shutdown complete"
@@ -639,7 +678,8 @@ main() {
         local state; state=$(get_state)
         case "$state" in
             RECORDING)
-                # ffmpeg may still be capturing — only stop if the mic is gone.
+                # Cancel any pending stop grace period and re-evaluate cleanly.
+                cancel_stop_debounce
                 local mc; mc=$(count_mic_source_outputs)
                 if (( mc == 0 )); then
                     info "Mic no longer active after restart — stopping recording"
