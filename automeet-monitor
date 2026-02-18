@@ -310,19 +310,16 @@ start_recording() {
     # ── Audio mixing and codec selection ──────────────────────────────────────
     if [[ "$has_video" == "true" ]]; then
         # Input layout: 0=screen, 1=mic, 2=system (optional)
-        # Scale to half resolution to reduce encoding load while keeping full screen visible
+        # Full resolution with high quality encoding
         if [[ -n "$mon" ]]; then
             cmd+=(
-                -filter_complex "[0:v]scale=iw/2:ih/2[vout];[1:a][2:a]amix=inputs=2:duration=first[aout]"
-                -map "[vout]" -map "[aout]"
+                -filter_complex "[1:a][2:a]amix=inputs=2:duration=first[aout]"
+                -map 0:v -map "[aout]"
             )
         else
-            cmd+=(
-                -filter_complex "[0:v]scale=iw/2:ih/2[vout]"
-                -map "[vout]" -map 1:a
-            )
+            cmd+=( -map 0:v -map 1:a )
         fi
-        cmd+=( -c:v libx264 -preset ultrafast -crf 28 \
+        cmd+=( -c:v libx264 -preset ultrafast -crf 20 \
                -c:a aac -b:a "$AUDIO_BITRATE" )
     else
         # Audio-only: input layout 0=mic, 1=system (optional)
