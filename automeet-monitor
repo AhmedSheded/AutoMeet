@@ -465,7 +465,7 @@ show_popup() {
             2>/dev/null &
         local zp=$!
         echo "$zp" > "$POPUP_PID_FILE"
-        wait "$zp" || true          # wait is safe: zenity is a child of THIS subshell
+        wait "$zp"
         exit_code=$?
         rm -f "$POPUP_PID_FILE"
 
